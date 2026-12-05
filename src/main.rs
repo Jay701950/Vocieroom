@@ -3,20 +3,22 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::{HeaderMap, StatusCode},
-    response::{Html, Response},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 struct Peer {
@@ -28,6 +30,8 @@ struct Peer {
     sharing: bool,
     share_off: bool,
     cid: String,
+    // 로그인한 사람의 Firebase uid (서버가 토큰으로 직접 확인한 값). 게스트는 None
+    uid: Option<String>,
 }
 struct Room {
     name: String,
@@ -39,6 +43,99 @@ type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
 fn short() -> String {
     Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+// ---- 로그인 확인 / 가입된 아이디 확인 (Firebase) ----
+// static/index.html 안의 Firebase 웹 설정과 같은 값이에요. (웹 API 키는 공개돼도 되는 값)
+const FB_KEY: &str = "AIzaSyBNJjiLMgiBw8O8ewz8A-r0EWXFTHaf1zw";
+const FB_PROJECT: &str = "voiceroom-3f840";
+
+fn http() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("http client")
+    })
+}
+
+// Firebase 웹 키에 '허용 사이트(리퍼러)' 제한이 걸려 있어도 통과하도록 우리 사이트 주소를 같이 보내요.
+// (Render 는 RENDER_EXTERNAL_URL 을 자동으로 넣어 줘요. 직접 지정하려면 PUBLIC_URL)
+fn google(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let site = std::env::var("PUBLIC_URL").or_else(|_| std::env::var("RENDER_EXTERNAL_URL"));
+    match site {
+        Ok(u) if !u.is_empty() => rb.header("Referer", format!("{}/", u.trim_end_matches('/'))),
+        _ => rb,
+    }
+}
+
+// index.html 의 hx() 와 같은 규칙: 아이디(대소문자 무시, NFC) → SHA-256 앞 16바이트 hex
+fn name_hash(name: &str) -> String {
+    let norm: String = name.nfc().collect::<String>().to_lowercase();
+    let d = Sha256::digest(norm.as_bytes());
+    d.iter().take(16).map(|b| format!("{:02x}", b)).collect()
+}
+
+// 이미 가입된 아이디인지 Firestore(usernames 문서)에서 확인해요.
+// 확인이 안 되면(네트워크 문제 등) 막지 않고 통과시켜요. (서버 로그에 이유가 남아요)
+async fn username_taken(name: &str) -> bool {
+    let url = format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/usernames/{}?key={}",
+        FB_PROJECT,
+        name_hash(name),
+        FB_KEY
+    );
+    match google(http().get(url)).send().await {
+        Ok(r) => match r.status().as_u16() {
+            200 => true,
+            404 => false,
+            s => {
+                eprintln!("[nick] 가입 여부 확인 실패: HTTP {s} (Firestore 규칙/웹 API 키 제한을 확인해 보세요)");
+                false
+            }
+        },
+        Err(e) => {
+            eprintln!("[nick] 가입 여부 확인 실패: {e}");
+            false
+        }
+    }
+}
+
+enum Login {
+    Ok(String, String), // (uid, 아이디)
+    Bad,                // 가짜이거나 만료된 토큰
+    Down,               // 구글 쪽 문제로 확인하지 못함
+}
+
+// 클라이언트가 보낸 Firebase 로그인 토큰을 구글에 물어봐서 진짜인지, 누구인지 확인해요.
+async fn verify_token(tok: &str) -> Login {
+    let url = format!("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={}", FB_KEY);
+    let res = google(http().post(url)).json(&json!({ "idToken": tok })).send().await;
+    let r = match res {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[auth] 토큰 확인 실패: {e}");
+            return Login::Down;
+        }
+    };
+    let st = r.status().as_u16();
+    if st == 400 {
+        return Login::Bad;
+    }
+    if !(200..300).contains(&st) {
+        eprintln!("[auth] 토큰 확인 실패: HTTP {st} (Firebase 웹 API 키 제한을 확인해 보세요)");
+        return Login::Down;
+    }
+    let v: Value = match r.json().await {
+        Ok(v) => v,
+        Err(_) => return Login::Down,
+    };
+    let u = &v["users"][0];
+    match (u["localId"].as_str(), u["displayName"].as_str()) {
+        (Some(id), Some(n)) if !n.trim().is_empty() => Login::Ok(id.to_string(), n.trim().to_string()),
+        _ => Login::Bad,
+    }
 }
 
 async fn list_rooms(State(rooms): State<Rooms>) -> Json<Value> {
@@ -67,6 +164,41 @@ async fn add_room(State(rooms): State<Rooms>, Json(b): Json<Value>) -> Result<Js
 }
 
 #[derive(Deserialize)]
+struct NQ {
+    #[serde(default)]
+    n: String,
+}
+
+// 게스트 닉네임 미리 확인용: 이미 가입된 아이디면 {"taken": true}
+async fn nick_check(Query(q): Query<NQ>) -> Json<Value> {
+    let n: String = q.n.trim().chars().take(12).collect();
+    Json(json!({ "taken": !n.is_empty() && username_taken(&n).await }))
+}
+
+#[derive(Deserialize)]
+struct PQ {
+    #[serde(default)]
+    u: String,
+}
+
+// 친구 목록용: 주어진 uid(쉼표로 구분) 중 지금 방에 들어가 있는 사람과 그 방 정보
+async fn presence(State(rooms): State<Rooms>, Query(q): Query<PQ>) -> Json<Value> {
+    let want: Vec<&str> = q.u.split(',').filter(|s| !s.is_empty()).take(100).collect();
+    let rooms = rooms.lock().unwrap();
+    let mut out = serde_json::Map::new();
+    for (rid, r) in rooms.iter() {
+        for p in r.peers.values() {
+            if let Some(u) = &p.uid {
+                if want.contains(&u.as_str()) {
+                    out.insert(u.clone(), json!({"id": rid, "title": r.name, "max": r.max, "n": r.peers.len()}));
+                }
+            }
+        }
+    }
+    Json(Value::Object(out))
+}
+
+#[derive(Deserialize)]
 struct Q {
     room: String,
 }
@@ -80,7 +212,7 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
     let (tx, mut rx) = unbounded_channel::<Message>();
     let id = short();
 
-    // 첫 메시지 = 클라이언트가 보내는 {name, avatar} (로그인/프사는 Firebase에서 가져온 값)
+    // 첫 메시지 = 클라이언트가 보내는 {name, avatar, cid, token} (프사는 Firebase에서 가져온 값)
     let hello = loop {
         match stream.next().await {
             Some(Ok(Message::Text(t))) => break serde_json::from_str::<Value>(&t).unwrap_or_default(),
@@ -88,8 +220,33 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
             _ => return,
         }
     };
-    let name: String = hello["name"].as_str().unwrap_or("").trim().chars().take(12).collect();
-    let name = if name.is_empty() { "손님".to_string() } else { name };
+    let guest: String = hello["name"].as_str().unwrap_or("").trim().chars().take(12).collect();
+    let guest = if guest.is_empty() { "손님".to_string() } else { guest };
+
+    // 로그인한 사람: 토큰을 서버가 직접 확인해서 아이디와 uid 를 정해요. (클라이언트가 보낸 이름은 믿지 않아요)
+    // 게스트: 이미 가입된 아이디(닉네임)면 입장할 수 없어요.
+    let token = hello["token"].as_str().filter(|t| !t.is_empty()).map(String::from);
+    let (name, uid): (String, Option<String>) = match token {
+        Some(tok) => match verify_token(&tok).await {
+            Login::Ok(uid, n) => (n.chars().take(12).collect(), Some(uid)),
+            Login::Bad => {
+                let m = json!({"t": "err", "m": "로그인 정보를 확인하지 못했어요. 다시 로그인해 주세요"});
+                let _ = sink.send(Message::Text(m.to_string())).await;
+                return;
+            }
+            // 구글 쪽 문제로 확인을 못 한 경우엔 예전처럼 보낸 이름으로 입장시켜요 (uid 없음 → 친구 기능에 안 보임)
+            Login::Down => (guest, None),
+        },
+        None => {
+            if username_taken(&guest).await {
+                let m = json!({"t": "err", "code": "taken", "m": "이미 가입된 아이디예요. 다른 닉네임으로 들어와 주세요"});
+                let _ = sink.send(Message::Text(m.to_string())).await;
+                return;
+            }
+            (guest, None)
+        }
+    };
+
     let avatar: Option<String> = hello["avatar"]
         .as_str()
         .filter(|a| {
@@ -132,7 +289,17 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
                 }
                 r.peers.insert(
                     id.clone(),
-                    Peer { name: name.clone(), avatar: avatar.clone(), tx: tx.clone(), muted: false, forced: false, sharing: false, share_off: false, cid: cid.clone() },
+                    Peer {
+                        name: name.clone(),
+                        avatar: avatar.clone(),
+                        tx: tx.clone(),
+                        muted: false,
+                        forced: false,
+                        sharing: false,
+                        share_off: false,
+                        cid: cid.clone(),
+                        uid: uid.clone(),
+                    },
                 );
                 Ok((peers, r.chat.clone()))
             }
@@ -351,12 +518,31 @@ async fn admin_share(State(rooms): State<Rooms>, h: HeaderMap, Json(b): Json<Val
     StatusCode::OK
 }
 
+// index.html 은 그대로 두고, 보안(guard.js)·친구(friends.js) 스크립트만 끝에 붙여서 내려줘요
+fn index_page() -> String {
+    include_str!("../static/index.html").replace(
+        "</body>",
+        "<script src=\"/guard.js\"></script>\n<script type=\"module\" src=\"/friends.js\"></script>\n</body>",
+    )
+}
+
+fn js(body: &'static str) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
+        body,
+    )
+}
+
 #[tokio::main]
 async fn main() {
     let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
     let app = Router::new()
-        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
+        .route("/", get(|| async { Html(index_page()) }))
+        .route("/guard.js", get(|| async { js(include_str!("../static/guard.js")) }))
+        .route("/friends.js", get(|| async { js(include_str!("../static/friends.js")) }))
         .route("/api/rooms", get(list_rooms).post(add_room))
+        .route("/api/nick", get(nick_check))
+        .route("/api/presence", get(presence))
         .route("/ws", get(ws_handler))
         .route("/admin", get(|| async { Html(include_str!("../static/admin.html")) }))
         .route("/api/admin/rooms", get(admin_rooms))
