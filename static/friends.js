@@ -1,5 +1,5 @@
 // 보이스룸 친구 기능
-//  - 로비의 "친구" 버튼 → 아이디로 요청 보내기 / 받은 요청 수락·거절 / 친구 목록(지금 어느 방에 있는지) / 친구 방으로 바로 입장
+//  - 로비의 "친구" 버튼 → 표시이름으로 요청 보내기 / 받은 요청 수락·거절 / 친구 목록(지금 어느 방에 있는지) / 친구 방으로 바로 입장
 //  - 친구 관계는 Firestore 'friendships' 컬렉션에 저장돼요. 문서 id = 보낸사람uid_받는사람uid, 서로 한 번씩 보내면 친구예요.
 //  - 지금 어느 방에 있는지는 서버(/api/presence)가 알려 줘요. (방에 들어가 있는 사람만 보여요)
 // index.html 은 그대로 두고, 서버(src/main.rs 의 index_page)가 이 파일을 붙여서 내려줘요.
@@ -21,11 +21,20 @@ const app = await new Promise((res) => {
 const auth = getAuth(app);
 const db = getFirestore(app);
 
-// 아이디 → usernames 문서 id (index.html 의 hx() 와 같은 규칙)
+// 이름 → 예약 문서 id (index.html 의 hx() 와 같은 규칙)
 const hx = async (n) => {
   const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(n.normalize('NFC').toLowerCase()));
   return [...new Uint8Array(h)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
 };
+// 표시이름(nicknames)으로 찾고, 없으면 옛 계정(아이디가 곧 이름)인 usernames 에서 찾아요
+async function lookup(name) {
+  const h = await hx(name);
+  const [a, b] = await Promise.all([getDoc(doc(db, 'nicknames', h)), getDoc(doc(db, 'usernames', h))]);
+  const s = a.exists() ? a : b.exists() ? b : null;
+  return s ? { uid: s.data().uid, name: s.data().name || name } : null;
+}
+// 내 표시이름 (profile.js 가 알려 줘요. 없으면 로그인 아이디)
+const myName = () => (window.vrNick && window.vrNick()) || (auth.currentUser && auth.currentUser.displayName) || '';
 
 // ---------- 화면 ----------
 const svg = (d) => `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
@@ -71,7 +80,7 @@ sheet.className = 'sheet';
 sheet.id = 'mFr';
 sheet.innerHTML = `<div class="panel setp">
   <div class="dh"><h3>친구</h3><button class="xbtn" id="xfr" aria-label="닫기">${ICON.x}</button></div>
-  <div class="cin" style="margin-top:14px"><input id="fa" maxlength="12" placeholder="아이디로 친구 요청 보내기" autocomplete="off"><button class="send" id="fadd" aria-label="요청 보내기">${ICON.plus}</button></div>
+  <div class="cin" style="margin-top:14px"><input id="fa" maxlength="12" placeholder="표시이름으로 친구 요청 보내기" autocomplete="off"><button class="send" id="fadd" aria-label="요청 보내기">${ICON.plus}</button></div>
   <div id="fbody"></div>
 </div>`;
 document.body.append(sheet);
@@ -88,6 +97,8 @@ let FP = {}; // 지금 방에 있는 친구: uid → {id, title, max, n}
 let lastFP = '';
 let unsubs = [];
 let frErr = '';
+let gotO = false;
+let gotI = false;
 const NV = new Map(); // 상대 uid → 확인된 이름 (null=확인 중, false=가짜)
 const pair = (a, b) => a + '_' + b;
 const fname = (u) => {
@@ -97,8 +108,10 @@ const fname = (u) => {
 const friends = () => [...FO.keys()].filter((u) => FI.has(u)).map((u) => ({ u, name: fname(u) }));
 const inReq = () => [...FI.keys()].filter((u) => !FO.has(u)).map((u) => ({ u, name: fname(u) }));
 const outReq = () => [...FO.keys()].filter((u) => !FI.has(u)).map((u) => ({ u, name: FO.get(u).toName || '?' }));
+// 로비의 친구 전용 방 확인용 (아직 못 불러왔으면 null)
+window.vrFriends = () => (gotO && gotI ? new Set(friends().map((f) => f.u)) : null);
 
-// 상대가 보낸 이름이 진짜 그 사람 이름인지 확인 (usernames 문서의 uid 와 같을 때만 인정)
+// 상대가 보낸 이름이 진짜 그 사람 이름인지 확인 (이름 예약 문서의 uid 와 같을 때만 인정)
 async function checkNames() {
   for (const [u, d] of [...FI]) {
     const claim = d.fromName || '';
@@ -106,8 +119,8 @@ async function checkNames() {
     if (v && v.claim === claim) continue;
     NV.set(u, { claim, name: null });
     try {
-      const s = await getDoc(doc(db, 'usernames', await hx(claim)));
-      NV.set(u, { claim, name: s.exists() && s.data().uid === u ? s.data().name || claim : false });
+      const r = await lookup(claim);
+      NV.set(u, { claim, name: r && r.uid === u ? r.name : false });
     } catch (e) {
       NV.delete(u);
     }
@@ -115,14 +128,15 @@ async function checkNames() {
   }
 }
 
-// 내 아이디를 바꿨으면 내가 보낸 문서의 이름도 맞춰 줘요
+// 내 표시이름을 바꿨으면 내가 보낸 문서의 이름도 맞춰 줘요
 function heal() {
   const u = auth.currentUser;
-  if (!u || !u.displayName) return;
-  const stale = [...FO.entries()].filter(([, d]) => d.fromName !== u.displayName);
+  const nm = myName();
+  if (!u || !nm) return;
+  const stale = [...FO.entries()].filter(([, d]) => d.fromName !== nm);
   if (!stale.length) return;
   const b = writeBatch(db);
-  stale.forEach(([to]) => b.update(doc(db, 'friendships', pair(u.uid, to)), { fromName: u.displayName }));
+  stale.forEach(([to]) => b.update(doc(db, 'friendships', pair(u.uid, to)), { fromName: nm }));
   b.commit().catch(() => {});
 }
 setInterval(heal, 10000);
@@ -139,6 +153,7 @@ function startFr(u) {
       query(col, where('from', '==', u.uid)),
       (s) => {
         FO = new Map(s.docs.map((d) => [d.data().to, d.data()]));
+        gotO = true;
         heal();
         refresh();
       },
@@ -150,6 +165,7 @@ function startFr(u) {
       query(col, where('to', '==', u.uid)),
       (s) => {
         FI = new Map(s.docs.map((d) => [d.data().from, d.data()]));
+        gotI = true;
         checkNames();
         refresh();
       },
@@ -165,6 +181,8 @@ function stopFr() {
   FP = {};
   lastFP = '';
   frErr = '';
+  gotO = false;
+  gotI = false;
   paint();
 }
 onAuthStateChanged(auth, (u) => (u ? startFr(u) : stopFr()));
@@ -268,7 +286,7 @@ function draw() {
 
   const fl = friends().sort((a, b) => (FP[b.u] ? 1 : 0) - (FP[a.u] ? 1 : 0) || a.name.localeCompare(b.name, 'ko'));
   out.push(label('친구 ' + fl.length + '명'));
-  if (!fl.length) out.push(note('아직 친구가 없어요. 위에 친구의 아이디를 입력해서 요청을 보내 보세요.'));
+  if (!fl.length) out.push(note('아직 친구가 없어요. 위에 친구의 표시이름을 입력해서 요청을 보내 보세요.'));
   fl.forEach((f) => {
     const p = FP[f.u];
     const full = p && p.n >= p.max;
@@ -300,23 +318,22 @@ async function act(f, ok) {
   }
 }
 
-// 아이디로 친구 요청 (상대가 이미 나한테 보냈으면 바로 친구가 돼요)
+// 표시이름으로 친구 요청 (상대가 이미 나한테 보냈으면 바로 친구가 돼요)
 async function add(name) {
   const u = auth.currentUser;
   if (!u) throw { message: '로그인이 필요해요' };
-  if ([...name].length < 2) throw { message: '아이디는 2자 이상이에요' };
-  const s = await getDoc(doc(db, 'usernames', await hx(name)));
-  if (!s.exists()) throw { message: '없는 아이디예요' };
-  const t = s.data();
+  if ([...name].length < 2) throw { message: '이름은 2자 이상이에요' };
+  const t = await lookup(name);
+  if (!t) throw { message: '없는 사용자예요' };
   if (t.uid === u.uid) throw { message: '나 자신은 추가할 수 없어요' };
   if (FO.has(t.uid)) throw { message: FI.has(t.uid) ? '이미 친구예요' : '이미 요청을 보냈어요' };
-  await setDoc(doc(db, 'friendships', pair(u.uid, t.uid)), { from: u.uid, to: t.uid, fromName: u.displayName || '', toName: t.name || name });
+  await setDoc(doc(db, 'friendships', pair(u.uid, t.uid)), { from: u.uid, to: t.uid, fromName: myName(), toName: t.name });
   return FI.has(t.uid) ? 'friend' : 'sent';
 }
 async function accept(r) {
   const u = auth.currentUser;
   const v = NV.get(r.u);
-  await setDoc(doc(db, 'friendships', pair(u.uid, r.u)), { from: u.uid, to: r.u, fromName: u.displayName || '', toName: v && v.name ? v.name : r.name });
+  await setDoc(doc(db, 'friendships', pair(u.uid, r.u)), { from: u.uid, to: r.u, fromName: myName(), toName: v && v.name ? v.name : r.name });
 }
 // in = 받은 요청 거절, out = 보낸 요청 취소, both = 친구 삭제
 async function del(uid, which) {
