@@ -38,6 +38,9 @@ struct Room {
     max: usize,
     peers: HashMap<String, Peer>,
     chat: Vec<Value>,
+    // 친구 전용 방: 방 주인(uid)과 서로 친구인 사람만 입장 가능
+    fo: bool,
+    owner: Option<String>,
 }
 type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
@@ -45,7 +48,7 @@ fn short() -> String {
     Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
-// ---- 로그인 확인 / 가입된 아이디 확인 (Firebase) ----
+// ---- 로그인 확인 / 이름 확인 (Firebase) ----
 // static/index.html 안의 Firebase 웹 설정과 같은 값이에요. (웹 API 키는 공개돼도 되는 값)
 const FB_KEY: &str = "AIzaSyBNJjiLMgiBw8O8ewz8A-r0EWXFTHaf1zw";
 const FB_PROJECT: &str = "voiceroom-3f840";
@@ -70,40 +73,59 @@ fn google(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     }
 }
 
-// index.html 의 hx() 와 같은 규칙: 아이디(대소문자 무시, NFC) → SHA-256 앞 16바이트 hex
+fn fs_url(path: &str) -> String {
+    format!(
+        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/{}?key={}",
+        FB_PROJECT, path, FB_KEY
+    )
+}
+
+// index.html 의 hx() 와 같은 규칙: 이름(대소문자 무시, NFC) → SHA-256 앞 16바이트 hex
 fn name_hash(name: &str) -> String {
     let norm: String = name.nfc().collect::<String>().to_lowercase();
     let d = Sha256::digest(norm.as_bytes());
     d.iter().take(16).map(|b| format!("{:02x}", b)).collect()
 }
 
-// 이미 가입된 아이디인지 Firestore(usernames 문서)에서 확인해요.
-// 확인이 안 되면(네트워크 문제 등) 막지 않고 통과시켜요. (서버 로그에 이유가 남아요)
-async fn username_taken(name: &str) -> bool {
-    let url = format!(
-        "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/usernames/{}?key={}",
-        FB_PROJECT,
-        name_hash(name),
-        FB_KEY
-    );
+// 이름 예약 문서(usernames: 로그인 아이디, nicknames: 표시이름)의 주인 uid. 확인이 안 되면 Err
+async fn reservation_owner(coll: &str, name: &str) -> Result<Option<String>, ()> {
+    let url = fs_url(&format!("{}/{}", coll, name_hash(name)));
     match google(http().get(url)).send().await {
         Ok(r) => match r.status().as_u16() {
-            200 => true,
-            404 => false,
+            200 => {
+                let v: Value = r.json().await.map_err(|_| ())?;
+                Ok(Some(v["fields"]["uid"]["stringValue"].as_str().unwrap_or("").to_string()))
+            }
+            404 => Ok(None),
             s => {
-                eprintln!("[nick] 가입 여부 확인 실패: HTTP {s} (Firestore 규칙/웹 API 키 제한을 확인해 보세요)");
-                false
+                eprintln!("[name] {coll} 확인 실패: HTTP {s} (Firestore 규칙/웹 API 키 제한을 확인해 보세요)");
+                Err(())
             }
         },
         Err(e) => {
-            eprintln!("[nick] 가입 여부 확인 실패: {e}");
-            false
+            eprintln!("[name] {coll} 확인 실패: {e}");
+            Err(())
         }
     }
 }
 
+// 이미 가입된 아이디/표시이름인지. 확인이 안 되면(네트워크 문제 등) 막지 않고 통과시켜요.
+async fn registered_taken(name: &str) -> bool {
+    let (a, b) = tokio::join!(reservation_owner("usernames", name), reservation_owner("nicknames", name));
+    matches!(a, Ok(Some(_))) || matches!(b, Ok(Some(_)))
+}
+
+// 이 uid 가 이 이름을 쓸 자격이 있는지: 예약 문서가 내 것이고, 다른 사람 것은 없어야 해요.
+async fn owns_name(uid: &str, name: &str) -> bool {
+    let (a, b) = tokio::join!(reservation_owner("usernames", name), reservation_owner("nicknames", name));
+    let (Ok(a), Ok(b)) = (a, b) else { return false };
+    let mine = a.as_deref() == Some(uid) || b.as_deref() == Some(uid);
+    let other = a.as_deref().map_or(false, |v| v != uid) || b.as_deref().map_or(false, |v| v != uid);
+    mine && !other
+}
+
 enum Login {
-    Ok(String, String), // (uid, 아이디)
+    Ok(String, String), // (uid, 로그인 아이디)
     Bad,                // 가짜이거나 만료된 토큰
     Down,               // 구글 쪽 문제로 확인하지 못함
 }
@@ -138,28 +160,96 @@ async fn verify_token(tok: &str) -> Login {
     }
 }
 
+// 내 표시이름(profiles 문서). 본인 토큰으로 읽어요.
+async fn profile_nick(uid: &str, tok: &str) -> Option<String> {
+    let r = google(http().get(fs_url(&format!("profiles/{}", uid)))).bearer_auth(tok).send().await.ok()?;
+    match r.status().as_u16() {
+        200 => {}
+        404 => return None,
+        s => {
+            eprintln!("[profile] 표시이름 확인 실패: HTTP {s} (Firestore 규칙에 profiles 를 추가했는지 확인해 보세요)");
+            return None;
+        }
+    }
+    let v: Value = r.json().await.ok()?;
+    let n = v["fields"]["nick"]["stringValue"].as_str()?.trim().to_string();
+    if n.is_empty() {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+// 로그인한 사람이 방에서 쓸 이름: 표시이름 → (없거나 자격이 없으면) 로그인 아이디. 둘 다 안 되면 None
+async fn resolve_name(uid: &str, disp: &str, tok: &str) -> Option<String> {
+    if let Some(n) = profile_nick(uid, tok).await {
+        if owns_name(uid, &n).await {
+            return Some(n);
+        }
+    }
+    if owns_name(uid, disp).await {
+        return Some(disp.to_string());
+    }
+    None
+}
+
+// 친구 문서가 있는지 (본인 토큰으로 읽어요. 없거나 읽을 수 없으면 false)
+async fn friendship_doc(id: &str, tok: &str) -> bool {
+    match google(http().get(fs_url(&format!("friendships/{}", id)))).bearer_auth(tok).send().await {
+        Ok(r) => r.status().as_u16() == 200,
+        Err(e) => {
+            eprintln!("[friends] 친구 확인 실패: {e}");
+            false
+        }
+    }
+}
+
+// 서로 친구인지 (양쪽 문서가 다 있어야 해요)
+async fn are_friends(a: &str, b: &str, tok: &str) -> bool {
+    let (x, y) = tokio::join!(
+        friendship_doc(&format!("{}_{}", a, b), tok),
+        friendship_doc(&format!("{}_{}", b, a), tok)
+    );
+    x && y
+}
+
 async fn list_rooms(State(rooms): State<Rooms>) -> Json<Value> {
     let rooms = rooms.lock().unwrap();
     Json(Value::Array(
         rooms
             .iter()
-            .map(|(id, r)| json!({"id": id, "name": r.name, "max": r.max, "n": r.peers.len()}))
+            .map(|(id, r)| json!({"id": id, "name": r.name, "max": r.max, "n": r.peers.len(), "fo": r.fo, "owner": r.owner}))
             .collect(),
     ))
 }
 
-async fn add_room(State(rooms): State<Rooms>, Json(b): Json<Value>) -> Result<Json<Value>, StatusCode> {
+async fn add_room(State(rooms): State<Rooms>, h: HeaderMap, Json(b): Json<Value>) -> Result<Json<Value>, StatusCode> {
     let name: String = b["name"].as_str().unwrap_or("").trim().chars().take(20).collect();
     let max = b["max"].as_u64().unwrap_or(4).clamp(2, 8) as usize;
     if name.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    // 친구 전용 방은 로그인한 사람만 만들 수 있고, 만든 사람이 방 주인이 돼요
+    let fo = b["friends"].as_bool().unwrap_or(false);
+    let mut owner: Option<String> = None;
+    if fo {
+        let tok = h
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        match verify_token(tok).await {
+            Login::Ok(uid, _) => owner = Some(uid),
+            Login::Bad => return Err(StatusCode::UNAUTHORIZED),
+            Login::Down => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
     }
     let mut rooms = rooms.lock().unwrap();
     if rooms.len() >= 50 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let id = short();
-    rooms.insert(id.clone(), Room { name, max, peers: HashMap::new(), chat: Vec::new() });
+    rooms.insert(id.clone(), Room { name, max, peers: HashMap::new(), chat: Vec::new(), fo, owner });
     Ok(Json(json!({"id": id})))
 }
 
@@ -169,10 +259,10 @@ struct NQ {
     n: String,
 }
 
-// 게스트 닉네임 미리 확인용: 이미 가입된 아이디면 {"taken": true}
+// 게스트 닉네임 미리 확인용: 이미 가입된 이름이면 {"taken": true}
 async fn nick_check(Query(q): Query<NQ>) -> Json<Value> {
     let n: String = q.n.trim().chars().take(12).collect();
-    Json(json!({ "taken": !n.is_empty() && username_taken(&n).await }))
+    Json(json!({ "taken": !n.is_empty() && registered_taken(&n).await }))
 }
 
 #[derive(Deserialize)]
@@ -223,29 +313,57 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
     let guest: String = hello["name"].as_str().unwrap_or("").trim().chars().take(12).collect();
     let guest = if guest.is_empty() { "손님".to_string() } else { guest };
 
-    // 로그인한 사람: 토큰을 서버가 직접 확인해서 아이디와 uid 를 정해요. (클라이언트가 보낸 이름은 믿지 않아요)
-    // 게스트: 이미 가입된 아이디(닉네임)면 입장할 수 없어요.
+    // 로그인한 사람: 토큰을 서버가 직접 확인하고, 표시이름(없으면 아이디)을 쓸 자격이 있는지도 확인해요.
+    // 확인이 안 되거나 게스트인 경우: 이미 가입된 이름(아이디/표시이름)이면 입장할 수 없어요.
     let token = hello["token"].as_str().filter(|t| !t.is_empty()).map(String::from);
-    let (name, uid): (String, Option<String>) = match token {
-        Some(tok) => match verify_token(&tok).await {
-            Login::Ok(uid, n) => (n.chars().take(12).collect(), Some(uid)),
+    let mut name: Option<String> = None;
+    let mut uid: Option<String> = None;
+    if let Some(tok) = &token {
+        match verify_token(tok).await {
+            Login::Ok(u, disp) => {
+                if let Some(n) = resolve_name(&u, &disp, tok).await {
+                    name = Some(n.chars().take(12).collect());
+                    uid = Some(u);
+                }
+            }
             Login::Bad => {
                 let m = json!({"t": "err", "m": "로그인 정보를 확인하지 못했어요. 다시 로그인해 주세요"});
                 let _ = sink.send(Message::Text(m.to_string())).await;
                 return;
             }
             // 구글 쪽 문제로 확인을 못 한 경우엔 예전처럼 보낸 이름으로 입장시켜요 (uid 없음 → 친구 기능에 안 보임)
-            Login::Down => (guest, None),
-        },
+            Login::Down => name = Some(guest.clone()),
+        }
+    }
+    let name: String = match name {
+        Some(n) => n,
         None => {
-            if username_taken(&guest).await {
+            if registered_taken(&guest).await {
                 let m = json!({"t": "err", "code": "taken", "m": "이미 가입된 아이디예요. 다른 닉네임으로 들어와 주세요"});
                 let _ = sink.send(Message::Text(m.to_string())).await;
                 return;
             }
-            (guest, None)
+            guest.clone()
         }
     };
+
+    // 친구 전용 방: 방 주인이거나, 주인과 서로 친구여야 들어올 수 있어요
+    let gate: Option<String> = {
+        let rs = rooms.lock().unwrap();
+        let g = rs.get(&room).filter(|r| r.fo).map(|r| r.owner.clone().unwrap_or_default());
+        g
+    };
+    if let Some(owner) = gate {
+        let ok = match (&uid, &token) {
+            (Some(me), Some(t)) => *me == owner || are_friends(&owner, me, t).await,
+            _ => false,
+        };
+        if !ok {
+            let m = json!({"t": "err", "m": "친구만 들어올 수 있는 방이에요"});
+            let _ = sink.send(Message::Text(m.to_string())).await;
+            return;
+        }
+    }
 
     let avatar: Option<String> = hello["avatar"]
         .as_str()
@@ -518,11 +636,11 @@ async fn admin_share(State(rooms): State<Rooms>, h: HeaderMap, Json(b): Json<Val
     StatusCode::OK
 }
 
-// index.html 은 그대로 두고, 보안(guard.js)·친구(friends.js) 스크립트만 끝에 붙여서 내려줘요
+// index.html 은 그대로 두고, 보안(guard.js)·프로필(profile.js)·친구(friends.js) 스크립트만 끝에 붙여서 내려줘요
 fn index_page() -> String {
     include_str!("../static/index.html").replace(
         "</body>",
-        "<script src=\"/guard.js\"></script>\n<script type=\"module\" src=\"/friends.js\"></script>\n</body>",
+        "<script src=\"/guard.js\"></script>\n<script type=\"module\" src=\"/profile.js\"></script>\n<script type=\"module\" src=\"/friends.js\"></script>\n</body>",
     )
 }
 
@@ -539,6 +657,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(|| async { Html(index_page()) }))
         .route("/guard.js", get(|| async { js(include_str!("../static/guard.js")) }))
+        .route("/profile.js", get(|| async { js(include_str!("../static/profile.js")) }))
         .route("/friends.js", get(|| async { js(include_str!("../static/friends.js")) }))
         .route("/api/rooms", get(list_rooms).post(add_room))
         .route("/api/nick", get(nick_check))
