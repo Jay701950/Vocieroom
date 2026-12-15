@@ -208,10 +208,7 @@ async fn friendship_doc(id: &str, tok: &str) -> bool {
 async fn are_friends(a: &str, b: &str, tok: &str) -> bool {
     let ab = format!("{}_{}", a, b);
     let ba = format!("{}_{}", b, a);
-    let (x, y) = tokio::join!(
-        friendship_doc(&ab, tok),
-        friendship_doc(&ba, tok)
-    );
+    let (x, y) = tokio::join!(friendship_doc(&ab, tok), friendship_doc(&ba, tok));
     x && y
 }
 
@@ -341,7 +338,11 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
         Some(n) => n,
         None => {
             if registered_taken(&guest).await {
-                let m = json!({"t": "err", "code": "taken", "m": "이미 가입된 아이디예요. 다른 닉네임으로 들어와 주세요"});
+                let m = if token.is_some() {
+                    json!({"t": "err", "m": "이름을 확인하지 못했어요. 설정에서 표시이름을 다시 정해 보세요"})
+                } else {
+                    json!({"t": "err", "code": "taken", "m": "이미 가입된 아이디예요. 다른 닉네임으로 들어와 주세요"})
+                };
                 let _ = sink.send(Message::Text(m.to_string())).await;
                 return;
             }

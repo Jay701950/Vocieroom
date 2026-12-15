@@ -95,7 +95,7 @@ async function changeNick(dn) {
   try {
     await b.commit();
   } catch (e) {
-    throw { message: '이미 사용 중인 표시이름이에요' };
+    throw e && e.code === 'permission-denied' ? { message: '권한 오류예요 (Firestore 규칙에 nicknames·profiles를 추가했는지 확인해 주세요)' } : { message: '이미 사용 중인 표시이름이에요' };
   }
   putNick(u.uid, dn);
   if (me) setMe({ ...me });
@@ -129,6 +129,8 @@ if (signup0) {
     const h = await hx(d);
     const [a, b] = await Promise.all([getDoc(doc(db, 'nicknames', h)), getDoc(doc(db, 'usernames', h))]);
     if (a.exists() || b.exists()) throw { message: '이미 사용 중인 표시이름이에요' };
+    // 로그인 아이디가 남의 표시이름과 겹치면 안 돼요
+    if ((await getDoc(doc(db, 'nicknames', await hx(n)))).exists()) throw { code: 'auth/email-already-in-use' };
     await signup0.call(this, n, p);
     try {
       await changeNick(d);
@@ -239,3 +241,8 @@ if (typeof enter0 === 'function') {
     return enter0.apply(this, arguments);
   };
 }
+// 로비는 이미 한 번 그려졌을 수 있어서, 위에서 바꾼 카드 모양으로 다시 그려요
+try {
+  lastRooms = '';
+  loadRooms();
+} catch (e) {}
