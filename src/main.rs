@@ -41,6 +41,8 @@ struct Room {
     // 친구 전용 방: 방 주인(uid)과 서로 친구인 사람만 입장 가능
     fo: bool,
     owner: Option<String>,
+    // 아무도 없게 된 시각 (10분 넘게 비어 있으면 방을 지워요)
+    empty_since: Option<Instant>,
 }
 type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
@@ -212,6 +214,78 @@ async fn are_friends(a: &str, b: &str, tok: &str) -> bool {
     x && y
 }
 
+// ---- 통화·화면 공유 연결을 도와주는 서버(STUN/TURN) 목록 ----
+// 기본: 구글 STUN 은 화면(index.html)에 이미 들어 있고, 여기서 Cloudflare STUN 을 하나 더 알려 줘요.
+// 선택(Render 환경변수):
+//   · CF_TURN_KEY_ID + CF_TURN_API_TOKEN : Cloudflare TURN (서버가 임시 비밀번호를 만들어서 나눠 줘요)
+//   · ICE_SERVERS_JSON : [{"urls":["turn:주소:3478"],"username":"아이디","credential":"비번"}, ...] 처럼 여러 개
+static ICE_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> = OnceLock::new();
+
+// Cloudflare 가 알려 주는 주소 중 53번 포트는 연결이 느려질 수 있어서 빼요
+fn drop_port_53(mut s: Value) -> Value {
+    if let Some(Value::Array(a)) = s.get_mut("urls") {
+        a.retain(|u| !u.as_str().map_or(false, |x| x.contains(":53?") || x.ends_with(":53")));
+    }
+    s
+}
+
+async fn cloudflare_ice() -> Option<Vec<Value>> {
+    let id = std::env::var("CF_TURN_KEY_ID").ok().filter(|s| !s.is_empty())?;
+    let token = std::env::var("CF_TURN_API_TOKEN").ok().filter(|s| !s.is_empty())?;
+    let cache = ICE_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let c = cache.lock().unwrap();
+        if let Some((t, v)) = c.as_ref() {
+            if t.elapsed() < Duration::from_secs(6 * 3600) {
+                return Some(v.clone());
+            }
+        }
+    }
+    for kind in ["generate-ice-servers", "generate"] {
+        let url = format!("https://rtc.live.cloudflare.com/v1/turn/keys/{}/credentials/{}", id, kind);
+        let r = match http().post(url).bearer_auth(&token).json(&json!({ "ttl": 86400 })).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[ice] Cloudflare TURN 요청 실패: {e}");
+                continue;
+            }
+        };
+        if !r.status().is_success() {
+            eprintln!("[ice] Cloudflare TURN 응답 HTTP {} (키 ID/토큰을 확인해 보세요)", r.status().as_u16());
+            continue;
+        }
+        let v: Value = match r.json().await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let ice = &v["iceServers"];
+        let list: Vec<Value> = if let Some(a) = ice.as_array() {
+            a.clone()
+        } else if ice.is_object() {
+            vec![ice.clone()]
+        } else {
+            continue;
+        };
+        let list: Vec<Value> = list.into_iter().map(drop_port_53).collect();
+        *cache.lock().unwrap() = Some((Instant::now(), list.clone()));
+        return Some(list);
+    }
+    None
+}
+
+async fn ice() -> Json<Value> {
+    let mut list: Vec<Value> = vec![json!({"urls": ["stun:stun.cloudflare.com:3478"]})];
+    if let Some(cf) = cloudflare_ice().await {
+        list.extend(cf);
+    }
+    match std::env::var("ICE_SERVERS_JSON").ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        Some(Value::Array(a)) => list.extend(a),
+        Some(o @ Value::Object(_)) => list.push(o),
+        _ => {}
+    }
+    Json(Value::Array(list))
+}
+
 async fn list_rooms(State(rooms): State<Rooms>) -> Json<Value> {
     let rooms = rooms.lock().unwrap();
     Json(Value::Array(
@@ -248,7 +322,7 @@ async fn add_room(State(rooms): State<Rooms>, h: HeaderMap, Json(b): Json<Value>
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let id = short();
-    rooms.insert(id.clone(), Room { name, max, peers: HashMap::new(), chat: Vec::new(), fo, owner });
+    rooms.insert(id.clone(), Room { name, max, peers: HashMap::new(), chat: Vec::new(), fo, owner, empty_since: Some(Instant::now()) });
     Ok(Json(json!({"id": id})))
 }
 
@@ -422,6 +496,7 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
                         uid: uid.clone(),
                     },
                 );
+                r.empty_since = None;
                 Ok((peers, r.chat.clone()))
             }
         }
@@ -520,6 +595,7 @@ async fn run(rooms: Rooms, sock: WebSocket, room: String) {
         r.peers.remove(&id);
         if r.peers.is_empty() {
             r.chat.clear(); // 방이 비면 채팅 기록 삭제
+            r.empty_since = Some(Instant::now());
         }
         let m = json!({"t": "leave", "id": id}).to_string();
         for p in r.peers.values() {
@@ -639,12 +715,17 @@ async fn admin_share(State(rooms): State<Rooms>, h: HeaderMap, Json(b): Json<Val
     StatusCode::OK
 }
 
-// index.html 은 그대로 두고, 보안(guard.js)·프로필(profile.js)·친구(friends.js) 스크립트만 끝에 붙여서 내려줘요
+// index.html 은 그대로 두고, 새 디자인(theme.css)·글꼴과 보안(guard.js)·오디오(audio.js)·테마(theme.js)·프로필(profile.js)·친구(friends.js)를 끼워서 내려줘요
 fn index_page() -> String {
-    include_str!("../static/index.html").replace(
-        "</body>",
-        "<script src=\"/guard.js\"></script>\n<script type=\"module\" src=\"/profile.js\"></script>\n<script type=\"module\" src=\"/friends.js\"></script>\n</body>",
-    )
+    include_str!("../static/index.html")
+        .replace(
+            "</head>",
+            "<link rel=\"preconnect\" href=\"https://cdn.jsdelivr.net\" crossorigin>\n<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css\">\n<link rel=\"stylesheet\" href=\"/theme.css\">\n</head>",
+        )
+        .replace(
+            "</body>",
+            "<script src=\"/guard.js\"></script>\n<script src=\"/audio.js\"></script>\n<script src=\"/theme.js\"></script>\n<script src=\"/share.js\"></script>\n<script type=\"module\" src=\"/profile.js\"></script>\n<script type=\"module\" src=\"/friends.js\"></script>\n</body>",
+        )
 }
 
 fn js(body: &'static str) -> impl IntoResponse {
@@ -654,17 +735,54 @@ fn js(body: &'static str) -> impl IntoResponse {
     )
 }
 
+fn css(body: &'static str) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
+        body,
+    )
+}
+
 #[tokio::main]
 async fn main() {
     let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
+
+    // 10분 넘게 아무도 없는 방은 자동으로 지워요 (30초마다 확인)
+    let reaper = rooms.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let now = Instant::now();
+            {
+                let mut rs = reaper.lock().unwrap();
+                for r in rs.values_mut() {
+                    if r.peers.is_empty() {
+                        if r.empty_since.is_none() {
+                            r.empty_since = Some(now);
+                        }
+                    } else {
+                        r.empty_since = None;
+                    }
+                }
+                rs.retain(|_, r| {
+                    !(r.peers.is_empty() && r.empty_since.map_or(false, |t| now.duration_since(t) >= Duration::from_secs(600)))
+                });
+            }
+        }
+    });
     let app = Router::new()
         .route("/", get(|| async { Html(index_page()) }))
         .route("/guard.js", get(|| async { js(include_str!("../static/guard.js")) }))
+        .route("/audio.js", get(|| async { js(include_str!("../static/audio.js")) }))
+        .route("/theme.js", get(|| async { js(include_str!("../static/theme.js")) }))
+        .route("/share.js", get(|| async { js(include_str!("../static/share.js")) }))
+        .route("/theme.css", get(|| async { css(include_str!("../static/theme.css")) }))
         .route("/profile.js", get(|| async { js(include_str!("../static/profile.js")) }))
         .route("/friends.js", get(|| async { js(include_str!("../static/friends.js")) }))
         .route("/api/rooms", get(list_rooms).post(add_room))
         .route("/api/nick", get(nick_check))
         .route("/api/presence", get(presence))
+        .route("/api/ice", get(ice))
         .route("/ws", get(ws_handler))
         .route("/admin", get(|| async { Html(include_str!("../static/admin.html")) }))
         .route("/api/admin/rooms", get(admin_rooms))

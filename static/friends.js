@@ -1,6 +1,7 @@
 // 보이스룸 친구 기능
 //  - 로비의 "친구" 버튼 → 표시이름으로 요청 보내기 / 받은 요청 수락·거절 / 친구 목록(지금 어느 방에 있는지) / 친구 방으로 바로 입장
-//  - 친구 관계는 Firestore 'friendships' 컬렉션에 저장돼요. 문서 id = 보낸사람uid_받는사람uid, 서로 한 번씩 보내면 친구예요.
+//  - 친구 관계는 Firestore 'friendships' 컬렉션에 저장돼요. 한 명이 요청을 보내고 상대가 수락하면 친구예요.
+//    (문서 id = 보낸사람uid_받는사람uid, 수락하면 반대 방향 문서가 하나 더 생겨서 서로 친구가 돼요)
 //  - 지금 어느 방에 있는지는 서버(/api/presence)가 알려 줘요. (방에 들어가 있는 사람만 보여요)
 // index.html 은 그대로 두고, 서버(src/main.rs 의 index_page)가 이 파일을 붙여서 내려줘요.
 import { getApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
@@ -81,6 +82,7 @@ sheet.id = 'mFr';
 sheet.innerHTML = `<div class="panel setp">
   <div class="dh"><h3>친구</h3><button class="xbtn" id="xfr" aria-label="닫기">${ICON.x}</button></div>
   <div class="cin" style="margin-top:14px"><input id="fa" maxlength="12" placeholder="표시이름으로 친구 요청 보내기" autocomplete="off"><button class="send" id="fadd" aria-label="요청 보내기">${ICON.plus}</button></div>
+  <div class="fr-tip">요청을 보내면 상대가 <b>수락</b>하는 순간 친구가 돼요. 서로 따로 보낼 필요 없어요.</div>
   <div id="fbody"></div>
 </div>`;
 document.body.append(sheet);
@@ -164,8 +166,19 @@ function startFr(u) {
     onSnapshot(
       query(col, where('to', '==', u.uid)),
       (s) => {
+        const first = !gotI;
         FI = new Map(s.docs.map((d) => [d.data().from, d.data()]));
         gotI = true;
+        // 새 친구 요청이 오면 알려 줘요 (처음 불러올 때는 제외)
+        if (!first && s.docChanges) {
+          const add = s.docChanges().filter((c) => c.type === 'added' && !FO.has(c.doc.data().from));
+          if (add.length) {
+            toast('새 친구 요청이 왔어요');
+            try {
+              sfx('chat');
+            } catch (e) {}
+          }
+        }
         checkNames();
         refresh();
       },

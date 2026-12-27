@@ -47,7 +47,7 @@ service cloud.firestore {
                 && request.resource.data.avatar.size() < 100000));
     }
 
-    // 친구 (문서 id = 보낸사람uid_받는사람uid, 서로 한 번씩 보내면 친구)
+    // 친구: 한 명이 요청을 보내고 상대가 수락하면 친구예요. (문서 id = 보낸사람uid_받는사람uid)
     match /friendships/{id} {
       allow read: if request.auth != null
         && (resource.data.from == request.auth.uid || resource.data.to == request.auth.uid);
